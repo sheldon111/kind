@@ -17,10 +17,12 @@ limitations under the License.
 package docker
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 
 	"sigs.k8s.io/kind/pkg/cluster/internal/providers/common"
+	"sigs.k8s.io/kind/pkg/exec"
 	"sigs.k8s.io/kind/pkg/internal/apis/config"
 	"sigs.k8s.io/kind/pkg/internal/assert"
 )
@@ -326,6 +328,145 @@ func TestMergeProxyEnvWithDockerConfig(t *testing.T) {
 				return "", nil
 			}))
 			assert.DeepEqual(t, tc.want, result)
+		})
+	}
+}
+
+func TestDockerConfigProxyEnvsEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		configJSON string
+		readErr    error
+		env        map[string]string
+		host       string
+		want       map[string]string
+	}{
+		{
+			name:       "no proxies field in config",
+			configJSON: `{"auths":{"https://index.docker.io/v1/":{}},"credsStore":"desktop","currentContext":"desktop-linux"}`,
+			env:        map[string]string{"DOCKER_CONFIG": "/tmp/docker-config"},
+			host:       "unix:///var/run/docker.sock",
+			want:       map[string]string{},
+		},
+		{
+			name:       "empty proxies map",
+			configJSON: `{"proxies":{}}`,
+			env:        map[string]string{"DOCKER_CONFIG": "/tmp/docker-config"},
+			host:       "unix:///var/run/docker.sock",
+			want:       map[string]string{},
+		},
+		{
+			name:       "only default proxy entry",
+			configJSON: `{"proxies":{"default":{"httpProxy":"http://proxy.default:3128","noProxy":"localhost"}}}`,
+			env:        map[string]string{"DOCKER_CONFIG": "/tmp/docker-config"},
+			host:       "unix:///var/run/docker.sock",
+			want: map[string]string{
+				common.HTTPProxy: "http://proxy.default:3128",
+				"http_proxy":     "http://proxy.default:3128",
+				common.NOProxy:   "localhost",
+				"no_proxy":       "localhost",
+			},
+		},
+		{
+			name:       "only non-default host entry matching host",
+			configJSON: `{"proxies":{"tcp://remote:2376":{"httpsProxy":"https://proxy.remote:4129"}}}`,
+			env:        map[string]string{"DOCKER_CONFIG": "/tmp/docker-config"},
+			host:       "tcp://remote:2376",
+			want: map[string]string{
+				common.HTTPSProxy: "https://proxy.remote:4129",
+				"https_proxy":     "https://proxy.remote:4129",
+			},
+		},
+		{
+			name:       "only non-default host entry not matching host",
+			configJSON: `{"proxies":{"tcp://remote:2376":{"httpsProxy":"https://proxy.remote:4129"}}}`,
+			env:        map[string]string{"DOCKER_CONFIG": "/tmp/docker-config"},
+			host:       "unix:///var/run/docker.sock",
+			want:       map[string]string{},
+		},
+		{
+			name:    "missing config file",
+			readErr: errors.New("not found"),
+			env:     map[string]string{"DOCKER_CONFIG": "/tmp/docker-config"},
+			want:    map[string]string{},
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := dockerConfigProxyEnvs(
+				func(key string) string { return tc.env[key] },
+				func(string) ([]byte, error) {
+					if tc.readErr != nil {
+						return nil, tc.readErr
+					}
+					return []byte(tc.configJSON), nil
+				},
+				func(string) (string, error) { return tc.host, nil },
+			)
+			assert.DeepEqual(t, tc.want, got)
+		})
+	}
+}
+
+var benchProxyEnvsSink map[string]string
+
+func BenchmarkDockerConfigProxyEnvs(b *testing.B) {
+	// Models inspectDockerContextHost's subprocess execution (exec.OutputLines)
+	// with a minimal local command as a lower bound on `docker context inspect`.
+	subprocessInspect := func(contextName string) (string, error) {
+		lines, err := exec.OutputLines(exec.Command("echo", "unix:///var/run/docker.sock"))
+		if err != nil || len(lines) == 0 {
+			return "", err
+		}
+		return lines[0], nil
+	}
+
+	cases := []struct {
+		name       string
+		configJSON []byte
+	}{
+		{
+			name: "NoProxiesConfigured",
+			configJSON: []byte(`{
+				"auths": {"https://index.docker.io/v1/": {}},
+				"credsStore": "desktop",
+				"currentContext": "desktop-linux"
+			}`),
+		},
+		{
+			name: "DefaultProxyOnly",
+			configJSON: []byte(`{
+				"currentContext": "desktop-linux",
+				"proxies": {
+					"default": {
+						"httpProxy": "http://proxy.default:3128",
+						"httpsProxy": "https://proxy.default:3129",
+						"noProxy": "default.internal"
+					}
+				}
+			}`),
+		},
+	}
+
+	getEnv := func(key string) string {
+		if key == "DOCKER_CONFIG" {
+			return "/tmp/docker-config"
+		}
+		return ""
+	}
+
+	for _, tc := range cases {
+		readFile := func(string) ([]byte, error) { return tc.configJSON, nil }
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				benchProxyEnvsSink = dockerConfigProxyEnvs(getEnv, readFile, subprocessInspect)
+			}
 		})
 	}
 }
