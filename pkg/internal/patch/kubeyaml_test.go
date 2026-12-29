@@ -17,6 +17,8 @@ limitations under the License.
 package patch
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"sigs.k8s.io/kind/pkg/internal/apis/config"
@@ -99,6 +101,144 @@ func TestKubeYAML(t *testing.T) {
 			assert.ExpectError(t, tc.ExpectError, err)
 			if err == nil {
 				assert.StringEqual(t, tc.ExpectOutput, out)
+			}
+		})
+	}
+}
+
+type capturingLogger struct {
+	log.NoopLogger
+	warnings []string
+}
+
+func (l *capturingLogger) Warnf(format string, args ...interface{}) {
+	l.warnings = append(l.warnings, fmt.Sprintf(format, args...))
+}
+
+func TestKubeYAMLEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty input", func(t *testing.T) {
+		t.Parallel()
+		out, err := KubeYAML("", nil, nil, log.NoopLogger{})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assert.StringEqual(t, "", out)
+	})
+
+	t.Run("invalid yaml toPatch", func(t *testing.T) {
+		t.Parallel()
+		if _, err := KubeYAML("a: [1, 2", nil, nil, log.NoopLogger{}); err == nil {
+			t.Fatalf("expected error for malformed toPatch YAML")
+		}
+	})
+
+	t.Run("scalar toPatch returns error", func(t *testing.T) {
+		t.Parallel()
+		if _, err := KubeYAML("just a string", nil, nil, log.NoopLogger{}); err == nil {
+			t.Fatalf("expected error for scalar toPatch YAML")
+		}
+	})
+
+	t.Run("non-string kind scalar coerced like sigs.k8s.io/yaml", func(t *testing.T) {
+		t.Parallel()
+		toPatch := "apiVersion: 1\nkind: 123\nfoo: bar\n"
+		patch := "kind: 123\nfoo: baz\n"
+		out, err := KubeYAML(toPatch, []string{patch}, nil, log.NoopLogger{})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out, "foo: baz") {
+			t.Errorf("expected patched output to contain 'foo: baz', got:\n%s", out)
+		}
+	})
+
+	t.Run("duplicate key patch logs warning with kind", func(t *testing.T) {
+		t.Parallel()
+		logger := &capturingLogger{}
+		out, err := KubeYAML(normalKubeadmConfig, []string{malformedPatchWithDuplicateKey}, nil, logger)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assert.StringEqual(t, malformedPatchWithDuplicateKeyKustomized, out)
+		if len(logger.warnings) != 1 || !strings.Contains(logger.warnings[0], "ClusterConfiguration") {
+			t.Errorf("expected 1 warning mentioning ClusterConfiguration, got: %v", logger.warnings)
+		}
+	})
+
+	t.Run("unmatched patches leave resources normalized", func(t *testing.T) {
+		t.Parallel()
+		out, err := KubeYAML(normalKubeadmConfig, []string{"kind: OtherKind\napiVersion: v1\nfoo: bar\n"}, nil, log.NoopLogger{})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assert.StringEqual(t, normalKubeadmConfigKustomized, out)
+	})
+}
+
+var benchKubeYAMLSink string
+
+func BenchmarkKubeYAML(b *testing.B) {
+	multiPatches := []string{
+		trivialPatch,
+		`kind: JoinConfiguration
+apiVersion: kubeadm.k8s.io/v1beta2
+nodeRegistration:
+  kubeletExtraArgs:
+    "v": "2"`,
+		`kind: KubeletConfiguration
+apiVersion: kubelet.config.k8s.io/v1beta1
+maxPods: 250`,
+	}
+	multi6902 := []config.PatchJSON6902{
+		trivialPatch6902,
+		{
+			Group:   "kubelet.config.k8s.io",
+			Version: "v1beta1",
+			Kind:    "KubeletConfiguration",
+			Patch:   "- op: replace\n  path: /imageGCHighThresholdPercent\n  value: 95",
+		},
+	}
+
+	cases := []struct {
+		name        string
+		toPatch     string
+		patches     []string
+		patches6902 []config.PatchJSON6902
+	}{
+		{
+			name:    "NoPatches",
+			toPatch: normalKubeadmConfig,
+		},
+		{
+			name:        "MergeAnd6902",
+			toPatch:     normalKubeadmConfig,
+			patches:     []string{trivialPatch},
+			patches6902: []config.PatchJSON6902{trivialPatch6902},
+		},
+		{
+			name:    "V1Beta4Merge",
+			toPatch: v1beta4KubeadmConfig,
+			patches: []string{unversionedOldStylePatch},
+		},
+		{
+			name:        "MultiPatchCluster",
+			toPatch:     normalKubeadmConfig,
+			patches:     multiPatches,
+			patches6902: multi6902,
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				out, err := KubeYAML(tc.toPatch, tc.patches, tc.patches6902, log.NoopLogger{})
+				if err != nil {
+					b.Fatal(err)
+				}
+				benchKubeYAMLSink = out
 			}
 		})
 	}
