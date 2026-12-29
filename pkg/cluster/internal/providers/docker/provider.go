@@ -50,6 +50,7 @@ func NewProvider(logger log.Logger) providers.Provider {
 type provider struct {
 	logger log.Logger
 	info   *providers.ProviderInfo
+	dInfo  *dockerInfo
 }
 
 // String implements fmt.Stringer
@@ -83,8 +84,9 @@ func (p *provider) Provision(status *cli.Status, cfg *config.Cluster) (err error
 	status.Start(fmt.Sprintf("Preparing nodes %s", icons))
 	defer func() { status.End(err == nil) }()
 
-	// plan creating the containers
-	createContainerFuncs, err := planCreation(cfg, networkName)
+	// plan creating the containers using cached docker info
+	dInfo, pInfo, _ := p.getDockerInfo()
+	createContainerFuncs, err := planCreation(cfg, networkName, dInfo, pInfo)
 	if err != nil {
 		return err
 	}
@@ -269,32 +271,47 @@ func (p *provider) CollectLogs(dir string, nodes []nodes.Node) error {
 // Info returns the provider info.
 // The info is cached on the first time of the execution.
 func (p *provider) Info() (*providers.ProviderInfo, error) {
-	var err error
-	if p.info == nil {
-		p.info, err = info()
+	_, pInfo, err := p.getDockerInfo()
+	return pInfo, err
+}
+
+func (p *provider) getDockerInfo() (*dockerInfo, *providers.ProviderInfo, error) {
+	if p.info != nil && p.dInfo != nil {
+		return p.dInfo, p.info, nil
 	}
-	return p.info, err
+	dInfo, pInfo, err := fetchDockerInfo()
+	if err == nil {
+		p.dInfo = dInfo
+		p.info = pInfo
+	}
+	return dInfo, pInfo, err
 }
 
 // dockerInfo corresponds to `docker info --format '{{json .}}'`
 type dockerInfo struct {
-	CgroupDriver    string   `json:"CgroupDriver"`  // "systemd", "cgroupfs", "none"
-	CgroupVersion   string   `json:"CgroupVersion"` // e.g. "2"
-	MemoryLimit     bool     `json:"MemoryLimit"`
-	PidsLimit       bool     `json:"PidsLimit"`
-	CPUShares       bool     `json:"CPUShares"`
-	SecurityOptions []string `json:"SecurityOptions"`
+	CgroupDriver    string     `json:"CgroupDriver"`  // "systemd", "cgroupfs", "none"
+	CgroupVersion   string     `json:"CgroupVersion"` // e.g. "2"
+	MemoryLimit     bool       `json:"MemoryLimit"`
+	PidsLimit       bool       `json:"PidsLimit"`
+	CPUShares       bool       `json:"CPUShares"`
+	SecurityOptions []string   `json:"SecurityOptions"`
+	Driver          string     `json:"Driver"`
+	DriverStatus    [][]string `json:"DriverStatus"`
 }
 
-func info() (*providers.ProviderInfo, error) {
+func fetchDockerInfo() (*dockerInfo, *providers.ProviderInfo, error) {
 	cmd := exec.Command("docker", "info", "--format", "{{json .}}")
 	out, err := exec.Output(cmd)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to get docker info")
+		return nil, nil, errors.Wrap(err, "failed to get docker info")
 	}
+	return parseDockerInfo(out)
+}
+
+func parseDockerInfo(out []byte) (*dockerInfo, *providers.ProviderInfo, error) {
 	var dInfo dockerInfo
 	if err := json.Unmarshal(out, &dInfo); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	info := providers.ProviderInfo{
 		Cgroup2: dInfo.CgroupVersion == "2",
@@ -312,7 +329,7 @@ func info() (*providers.ProviderInfo, error) {
 		csvReader := csv.NewReader(strings.NewReader(o))
 		sliceSlice, err := csvReader.ReadAll()
 		if err != nil {
-			return nil, err
+			return &dInfo, nil, err
 		}
 		for _, f := range sliceSlice {
 			for _, ff := range f {
@@ -322,5 +339,5 @@ func info() (*providers.ProviderInfo, error) {
 			}
 		}
 	}
-	return &info, nil
+	return &dInfo, &info, nil
 }

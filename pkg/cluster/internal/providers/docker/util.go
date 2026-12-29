@@ -17,9 +17,9 @@ limitations under the License.
 package docker
 
 import (
-	"encoding/json"
 	"strings"
 
+	"sigs.k8s.io/kind/pkg/cluster/internal/providers"
 	"sigs.k8s.io/kind/pkg/exec"
 )
 
@@ -34,14 +34,12 @@ func IsAvailable() bool {
 }
 
 // usernsRemap checks if userns-remap is enabled in dockerd
-func usernsRemap() bool {
-	cmd := exec.Command("docker", "info", "--format", "'{{json .SecurityOptions}}'")
-	lines, err := exec.OutputLines(cmd)
-	if err != nil {
+func usernsRemap(dInfo *dockerInfo) bool {
+	if dInfo == nil {
 		return false
 	}
-	if len(lines) > 0 {
-		if strings.Contains(lines[0], "name=userns") {
+	for _, opt := range dInfo.SecurityOptions {
+		if strings.Contains(opt, "name=userns") {
 			return true
 		}
 	}
@@ -51,39 +49,21 @@ func usernsRemap() bool {
 // mountDevMapper checks if the Docker storage driver is Btrfs or ZFS
 // or if the backing filesystem is Btrfs.
 // Rootless Docker cannot create device nodes, so skip the mount.
-func mountDevMapper() bool {
-	i, err := info()
-	if err == nil && i != nil && i.Rootless {
+func mountDevMapper(dInfo *dockerInfo, pInfo *providers.ProviderInfo) bool {
+	if pInfo != nil && pInfo.Rootless {
+		return false
+	}
+	if dInfo == nil {
 		return false
 	}
 
-	storage := ""
-	// check the docker storage driver
-	cmd := exec.Command("docker", "info", "-f", "{{.Driver}}")
-	lines, err := exec.OutputLines(cmd)
-	if err != nil || len(lines) != 1 {
-		return false
-	}
-
-	storage = strings.ToLower(strings.TrimSpace(lines[0]))
+	storage := strings.ToLower(strings.TrimSpace(dInfo.Driver))
 	if storage == "btrfs" || storage == "zfs" || storage == "devicemapper" {
 		return true
 	}
 
-	// check the backing file system
-	// docker info -f '{{json .DriverStatus  }}'
-	// [["Backing Filesystem","extfs"],["Supports d_type","true"],["Native Overlay Diff","true"]]
-	cmd = exec.Command("docker", "info", "-f", "{{json .DriverStatus }}")
-	lines, err = exec.OutputLines(cmd)
-	if err != nil || len(lines) != 1 {
-		return false
-	}
-	var dat [][]string
-	if err := json.Unmarshal([]byte(lines[0]), &dat); err != nil {
-		return false
-	}
-	for _, item := range dat {
-		if item[0] == "Backing Filesystem" {
+	for _, item := range dInfo.DriverStatus {
+		if len(item) >= 2 && item[0] == "Backing Filesystem" {
 			storage = strings.ToLower(item[1])
 			break
 		}
@@ -94,13 +74,6 @@ func mountDevMapper() bool {
 
 // rootless: use fuse-overlayfs by default
 // https://github.com/kubernetes-sigs/kind/issues/2275
-func mountFuse() bool {
-	i, err := info()
-	if err != nil {
-		return false
-	}
-	if i != nil && i.Rootless {
-		return true
-	}
-	return false
+func mountFuse(pInfo *providers.ProviderInfo) bool {
+	return pInfo != nil && pInfo.Rootless
 }

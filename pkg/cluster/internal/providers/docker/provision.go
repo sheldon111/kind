@@ -31,12 +31,13 @@ import (
 	"sigs.k8s.io/kind/pkg/fs"
 
 	"sigs.k8s.io/kind/pkg/cluster/internal/loadbalancer"
+	"sigs.k8s.io/kind/pkg/cluster/internal/providers"
 	"sigs.k8s.io/kind/pkg/cluster/internal/providers/common"
 	"sigs.k8s.io/kind/pkg/internal/apis/config"
 )
 
 // planCreation creates a slice of funcs that will create the containers
-func planCreation(cfg *config.Cluster, networkName string) (createContainerFuncs []func() error, err error) {
+func planCreation(cfg *config.Cluster, networkName string, dInfo *dockerInfo, pInfo *providers.ProviderInfo) (createContainerFuncs []func() error, err error) {
 	// we need to know all the names for NO_PROXY
 	// compute the names first before any actual node details
 	nodeNamer := common.MakeNodeNamer(cfg.Name)
@@ -51,7 +52,7 @@ func planCreation(cfg *config.Cluster, networkName string) (createContainerFuncs
 	}
 
 	// these apply to all container creation
-	genericArgs, err := commonArgs(cfg.Name, cfg, networkName, names)
+	genericArgs, err := commonArgsWithInfo(cfg.Name, cfg, networkName, names, dInfo, pInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -132,6 +133,11 @@ func planCreation(cfg *config.Cluster, networkName string) (createContainerFuncs
 
 // commonArgs computes static arguments that apply to all containers
 func commonArgs(cluster string, cfg *config.Cluster, networkName string, nodeNames []string) ([]string, error) {
+	dInfo, pInfo, _ := fetchDockerInfo()
+	return commonArgsWithInfo(cluster, cfg, networkName, nodeNames, dInfo, pInfo)
+}
+
+func commonArgsWithInfo(cluster string, cfg *config.Cluster, networkName string, nodeNames []string, dInfo *dockerInfo, pInfo *providers.ProviderInfo) ([]string, error) {
 	// standard arguments all nodes containers need, computed once
 	args := []string{
 		"--detach", // run the container detached
@@ -190,19 +196,19 @@ func commonArgs(cluster string, cfg *config.Cluster, networkName string, nodeNam
 	}
 
 	// handle hosts that have user namespace remapping enabled
-	if usernsRemap() {
+	if usernsRemap(dInfo) {
 		args = append(args, "--userns=host")
 	}
 
 	// handle Docker on Btrfs or ZFS
 	// https://github.com/kubernetes-sigs/kind/issues/1416#issuecomment-606514724
-	if mountDevMapper() {
+	if mountDevMapper(dInfo, pInfo) {
 		args = append(args, "--volume", "/dev/mapper:/dev/mapper")
 	}
 
 	// enable /dev/fuse explicitly for fuse-overlayfs
 	// (Rootless Docker does not automatically mount /dev/fuse with --privileged)
-	if mountFuse() {
+	if mountFuse(pInfo) {
 		args = append(args, "--device", "/dev/fuse")
 	}
 
