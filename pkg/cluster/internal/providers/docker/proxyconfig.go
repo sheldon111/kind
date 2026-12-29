@@ -61,8 +61,20 @@ func dockerConfigProxyEnvs(
 	if err := json.Unmarshal(rawConfig, &cfg); err != nil {
 		return map[string]string{}
 	}
+	if len(cfg.Proxies) == 0 {
+		return map[string]string{}
+	}
 
-	proxyCfg, ok := dockerProxySettings(cfg.Proxies, dockerHostForProxyLookup(getEnv, cfg, inspectContextHost))
+	var (
+		proxyCfg dockerProxyConfig
+		ok       bool
+	)
+	if len(cfg.Proxies) == 1 {
+		proxyCfg, ok = cfg.Proxies["default"]
+	}
+	if !ok {
+		proxyCfg, ok = dockerProxySettings(cfg.Proxies, dockerHostForProxyLookup(getEnv, cfg, inspectContextHost))
+	}
 	if !ok {
 		return map[string]string{}
 	}
