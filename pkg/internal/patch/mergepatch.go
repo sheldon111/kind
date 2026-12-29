@@ -30,7 +30,6 @@ type mergePatch struct {
 }
 
 func parseMergePatches(rawPatches []string, logger log.Logger) ([]mergePatch, error) {
-	patches := []mergePatch{}
 	// split document streams before trying to parse them
 	splitRawPatches := make([]string, 0, len(rawPatches))
 	for _, raw := range rawPatches {
@@ -40,27 +39,36 @@ func parseMergePatches(rawPatches []string, logger log.Logger) ([]mergePatch, er
 		}
 		splitRawPatches = append(splitRawPatches, splitRaw...)
 	}
+	patches := make([]mergePatch, 0, len(splitRawPatches))
 	for _, raw := range splitRawPatches {
-		matchInfo, err := parseYAMLMatchInfo(raw)
+		rawBytes := []byte(raw)
+		var info matchInfo
+		jsonBytes, err := yaml.YAMLToJSONStrict(rawBytes)
 		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-		json, err := yaml.YAMLToJSONStrict([]byte(raw))
-		if err != nil {
+			var metaErr error
+			info, metaErr = parseYAMLMatchInfo(raw)
+			if metaErr != nil {
+				return nil, errors.WithStack(metaErr)
+			}
 			logger.Warnf("Failed to strictly convert patch of kind %s to json: \"%v\". "+
 				"Trying more permissive conversion.",
-				matchInfo.Kind,
+				info.Kind,
 				err,
 			)
-			json, err = yaml.YAMLToJSON([]byte(raw))
+			jsonBytes, err = yaml.YAMLToJSON(rawBytes)
+			if err != nil {
+				return nil, errors.WithStack(err)
+			}
+		} else {
+			info, err = parseJSONMatchInfo(jsonBytes, raw)
 			if err != nil {
 				return nil, errors.WithStack(err)
 			}
 		}
 		patches = append(patches, mergePatch{
 			raw:       raw,
-			json:      json,
-			matchInfo: matchInfo,
+			json:      jsonBytes,
+			matchInfo: info,
 		})
 	}
 	return patches, nil

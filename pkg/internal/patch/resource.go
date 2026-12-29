@@ -82,23 +82,26 @@ func (r *resource) encodeTo(w io.Writer) error {
 }
 
 func parseResources(yamlDocumentStream string) ([]resource, error) {
-	resources := []resource{}
 	documents, err := splitYAMLDocuments(yamlDocumentStream)
 	if err != nil {
 		return nil, err
 	}
+	resources := make([]resource, 0, len(documents))
 	for _, raw := range documents {
-		matchInfo, err := parseYAMLMatchInfo(raw)
+		jsonBytes, err := yaml.YAMLToJSON([]byte(raw))
 		if err != nil {
+			if _, metaErr := parseYAMLMatchInfo(raw); metaErr != nil {
+				return nil, errors.WithStack(metaErr)
+			}
 			return nil, errors.WithStack(err)
 		}
-		json, err := yaml.YAMLToJSON([]byte(raw))
+		matchInfo, err := parseJSONMatchInfo(jsonBytes, raw)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
 		resources = append(resources, resource{
 			raw:       raw,
-			json:      json,
+			json:      jsonBytes,
 			matchInfo: matchInfo,
 		})
 	}

@@ -50,6 +50,7 @@ func KubeYAML(toPatch string, patches []string, patches6902 []config.PatchJSON69
 	}
 	// apply patches and build result
 	builder := &strings.Builder{}
+	builder.Grow(len(toPatch))
 	for i, r := range resources {
 		// apply merge patches
 		for _, p := range mergePatches {
