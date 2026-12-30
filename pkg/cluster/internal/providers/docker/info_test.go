@@ -17,149 +17,21 @@ limitations under the License.
 package docker
 
 import (
-	"fmt"
-	"io"
-	"os"
-	"path/filepath"
-	"runtime"
+	"errors"
 	"strings"
-	"sync"
 	"testing"
 
+	"sigs.k8s.io/kind/pkg/cluster/internal/providers"
 	"sigs.k8s.io/kind/pkg/internal/apis/config"
 	"sigs.k8s.io/kind/pkg/log"
 )
 
-var (
-	fakeDockerBinOnce sync.Once
-	fakeDockerBinDir  string
-	fakeDockerBinErr  error
-)
-
-func TestMain(m *testing.M) {
-	if strings.TrimSuffix(strings.ToLower(filepath.Base(os.Args[0])), ".exe") == "docker" {
-		os.Exit(runFakeDocker(os.Args[1:]))
+func isolateProxyEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(k, "")
 	}
-	code := m.Run()
-	if fakeDockerBinDir != "" {
-		_ = os.RemoveAll(fakeDockerBinDir)
-	}
-	os.Exit(code)
-}
-
-// runFakeDocker emulates `docker info --format {{json .}}` when the test
-// binary is invoked via a helper alias named "docker".
-func runFakeDocker(args []string) int {
-	if countFile := os.Getenv("FAKE_DOCKER_INFO_COUNT_FILE"); countFile != "" {
-		f, err := os.OpenFile(countFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "open count file: %v\n", err)
-			return 2
-		}
-		_, _ = fmt.Fprintln(f, strings.Join(args, " "))
-		_ = f.Close()
-	}
-	if os.Getenv("FAKE_DOCKER_INFO_FAIL") == "1" {
-		_, _ = fmt.Fprintln(os.Stderr, "Cannot connect to the Docker daemon")
-		return 1
-	}
-	if len(args) != 3 || args[0] != "info" || args[1] != "--format" || args[2] != "{{json .}}" {
-		_, _ = fmt.Fprintf(os.Stderr, "unexpected docker invocation: %v\n", args)
-		return 2
-	}
-	_, _ = fmt.Fprintln(os.Stdout, os.Getenv("FAKE_DOCKER_INFO_JSON"))
-	return 0
-}
-
-func linkOrCopyExe(exe, dir, name string) (string, error) {
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	dst := filepath.Join(dir, name)
-	if runtime.GOOS != "windows" {
-		if err := os.Symlink(exe, dst); err == nil {
-			return dst, nil
-		}
-	}
-	if err := os.Link(exe, dst); err == nil {
-		return dst, nil
-	}
-	srcFile, err := os.Open(exe)
-	if err != nil {
-		return "", fmt.Errorf("open executable %s: %w", exe, err)
-	}
-	defer srcFile.Close()
-	dstFile, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-	if err != nil {
-		return "", fmt.Errorf("create helper %s: %w", dst, err)
-	}
-	if _, err := io.Copy(dstFile, srcFile); err != nil {
-		_ = dstFile.Close()
-		return "", fmt.Errorf("copy helper %s: %w", dst, err)
-	}
-	if err := dstFile.Close(); err != nil {
-		return "", fmt.Errorf("close helper %s: %w", dst, err)
-	}
-	return dst, nil
-}
-
-func installFakeDocker(tb testing.TB, fullJSON string, fail bool) string {
-	tb.Helper()
-	fakeDockerBinOnce.Do(func() {
-		exe, err := os.Executable()
-		if err != nil {
-			fakeDockerBinErr = fmt.Errorf("os.Executable: %w", err)
-			return
-		}
-		dir, err := os.MkdirTemp("", "kind-fake-docker-info-*")
-		if err != nil {
-			fakeDockerBinErr = fmt.Errorf("os.MkdirTemp: %w", err)
-			return
-		}
-		if _, err := linkOrCopyExe(exe, dir, "docker"); err != nil {
-			_ = os.RemoveAll(dir)
-			fakeDockerBinErr = err
-			return
-		}
-		fakeDockerBinDir = dir
-	})
-	if fakeDockerBinErr != nil {
-		tb.Fatal(fakeDockerBinErr)
-	}
-	countFile := filepath.Join(tb.TempDir(), "calls.log")
-	tb.Setenv("PATH", fakeDockerBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	tb.Setenv("FAKE_DOCKER_INFO_JSON", fullJSON)
-	tb.Setenv("FAKE_DOCKER_INFO_COUNT_FILE", countFile)
-	if fail {
-		tb.Setenv("FAKE_DOCKER_INFO_FAIL", "1")
-	} else {
-		tb.Setenv("FAKE_DOCKER_INFO_FAIL", "")
-	}
-	// Prevent proxy lookup from reading host ~/.docker/config.json or spawning docker context inspect.
-	tb.Setenv("DOCKER_CONFIG", tb.TempDir())
-	tb.Setenv("HTTP_PROXY", "")
-	tb.Setenv("http_proxy", "")
-	tb.Setenv("HTTPS_PROXY", "")
-	tb.Setenv("https_proxy", "")
-	tb.Setenv("NO_PROXY", "")
-	tb.Setenv("no_proxy", "")
-	return countFile
-}
-
-func countFakeDockerCalls(tb testing.TB, countFile string) int {
-	tb.Helper()
-	data, err := os.ReadFile(countFile)
-	if os.IsNotExist(err) {
-		return 0
-	}
-	if err != nil {
-		tb.Fatalf("failed to read count file: %v", err)
-	}
-	trimmed := strings.TrimSpace(string(data))
-	if trimmed == "" {
-		return 0
-	}
-	return len(strings.Split(trimmed, "\n"))
 }
 
 func TestDockerInfoCommonArgs(t *testing.T) {
@@ -228,9 +100,15 @@ func TestDockerInfoCommonArgs(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			countFile := installFakeDocker(t, tc.fullJSON, false)
+			isolateProxyEnv(t)
 
+			calls := 0
 			p := NewProvider(log.NoopLogger{}).(*provider)
+			p.fetchInfo = func() (*dockerInfo, *providers.ProviderInfo, error) {
+				calls++
+				return parseDockerInfo([]byte(tc.fullJSON))
+			}
+
 			pInfo, err := p.Info()
 			if err != nil {
 				t.Fatalf("Info() failed: %v", err)
@@ -272,49 +150,50 @@ func TestDockerInfoCommonArgs(t *testing.T) {
 				t.Errorf("has /dev/fuse = %v, want %v (args=%q)", got, tc.wantFuseDevice, joined)
 			}
 
-			if calls := countFakeDockerCalls(t, countFile); calls != 1 {
-				t.Errorf("docker info called %d times, want 1", calls)
+			if calls != 1 {
+				t.Errorf("fetchInfo called %d times, want 1", calls)
 			}
 		})
 	}
 }
 
 func TestDockerInfoEdgeCases(t *testing.T) {
-	t.Run("docker info error is not cached and retries on subsequent call", func(t *testing.T) {
-		validJSON := `{"CgroupDriver":"systemd","CgroupVersion":"2","MemoryLimit":true,"PidsLimit":true,"CPUShares":true,"SecurityOptions":[],"Driver":"overlay2","DriverStatus":[]}`
-		countFile := installFakeDocker(t, validJSON, true)
-
+	t.Run("error is not cached and retries on subsequent call", func(t *testing.T) {
+		validJSON := []byte(`{"CgroupDriver":"systemd","CgroupVersion":"2","MemoryLimit":true,"PidsLimit":true,"CPUShares":true,"SecurityOptions":[],"Driver":"overlay2","DriverStatus":[]}`)
+		calls := 0
+		fail := true
 		p := NewProvider(log.NoopLogger{}).(*provider)
+		p.fetchInfo = func() (*dockerInfo, *providers.ProviderInfo, error) {
+			calls++
+			if fail {
+				return nil, nil, errors.New("daemon unavailable")
+			}
+			return parseDockerInfo(validJSON)
+		}
+
 		if _, err := p.Info(); err == nil {
 			t.Fatal("expected error from failing docker info, got nil")
 		}
-		if calls := countFakeDockerCalls(t, countFile); calls != 1 {
-			t.Fatalf("after failed Info(), docker info called %d times, want 1", calls)
+		if calls != 1 {
+			t.Fatalf("calls = %d, want 1", calls)
 		}
 
-		// Clear failure and verify the next call retries and caches the result.
-		t.Setenv("FAKE_DOCKER_INFO_FAIL", "")
+		fail = false
 		if _, err := p.Info(); err != nil {
 			t.Fatalf("expected retry Info() to succeed, got: %v", err)
 		}
 		if _, _, err := p.getDockerInfo(); err != nil {
 			t.Fatalf("expected cached getDockerInfo() to succeed, got: %v", err)
 		}
-		if calls := countFakeDockerCalls(t, countFile); calls != 2 {
-			t.Fatalf("after retry + cached call, docker info called %d times, want 2", calls)
+		if calls != 2 {
+			t.Fatalf("calls = %d, want 2", calls)
 		}
 	})
 
-	t.Run("nil dockerInfo and ProviderInfo safely default to false", func(t *testing.T) {
-		installFakeDocker(t, "", true)
-		if usernsRemap(nil) {
-			t.Error("usernsRemap(nil) = true, want false")
-		}
-		if mountDevMapper(nil, nil) {
-			t.Error("mountDevMapper(nil, nil) = true, want false")
-		}
-		if mountFuse(nil) {
-			t.Error("mountFuse(nil) = true, want false")
+	t.Run("nil info safely defaults to false", func(t *testing.T) {
+		isolateProxyEnv(t)
+		if usernsRemap(nil) || mountDevMapper(nil, nil) || mountFuse(nil) {
+			t.Fatal("expected nil info helpers to return false")
 		}
 		cfg := &config.Cluster{Name: "kind"}
 		config.SetDefaultsCluster(cfg)
@@ -334,11 +213,8 @@ func TestDockerInfoEdgeCases(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected CSV parse error, got nil")
 		}
-		if dInfo == nil {
-			t.Fatal("expected non-nil partial dInfo")
-		}
-		if pInfo != nil {
-			t.Fatalf("expected nil pInfo on CSV parse error, got %+v", pInfo)
+		if dInfo == nil || pInfo != nil {
+			t.Fatalf("got (dInfo=%v, pInfo=%v), want (non-nil, nil)", dInfo, pInfo)
 		}
 		if !mountDevMapper(dInfo, pInfo) {
 			t.Error("expected mountDevMapper to still inspect dInfo.Driver on partial parse")
@@ -352,57 +228,6 @@ func TestDockerInfoEdgeCases(t *testing.T) {
 		}
 		if mountDevMapper(dInfo, nil) {
 			t.Error("mountDevMapper with truncated DriverStatus = true, want false")
-		}
-	})
-}
-
-var benchCommonArgsSink []string
-
-func BenchmarkCommonArgsDockerInfo(b *testing.B) {
-	fullJSON := `{"CgroupDriver":"systemd","CgroupVersion":"2","MemoryLimit":true,"PidsLimit":true,"CPUShares":true,"SecurityOptions":["name=seccomp,profile=builtin","name=cgroupns"],"Driver":"overlay2","DriverStatus":[["Backing Filesystem","extfs"],["Supports d_type","true"]]}`
-	installFakeDocker(b, fullJSON, false)
-
-	cfg := &config.Cluster{Name: "kind"}
-	config.SetDefaultsCluster(cfg)
-	names := []string{"kind-control-plane"}
-
-	b.Run("CachedProvider", func(b *testing.B) {
-		p := NewProvider(log.NoopLogger{}).(*provider)
-		if _, err := p.Info(); err != nil {
-			b.Fatal(err)
-		}
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			dInfo, pInfo, err := p.getDockerInfo()
-			if err != nil {
-				b.Fatal(err)
-			}
-			args, err := commonArgs(cfg.Name, cfg, "kind", names, dInfo, pInfo)
-			if err != nil {
-				b.Fatal(err)
-			}
-			benchCommonArgsSink = args
-		}
-	})
-
-	b.Run("ColdProvider", func(b *testing.B) {
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			p := NewProvider(log.NoopLogger{}).(*provider)
-			if _, err := p.Info(); err != nil {
-				b.Fatal(err)
-			}
-			dInfo, pInfo, err := p.getDockerInfo()
-			if err != nil {
-				b.Fatal(err)
-			}
-			args, err := commonArgs(cfg.Name, cfg, "kind", names, dInfo, pInfo)
-			if err != nil {
-				b.Fatal(err)
-			}
-			benchCommonArgsSink = args
 		}
 	})
 }

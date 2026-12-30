@@ -48,9 +48,10 @@ func NewProvider(logger log.Logger) providers.Provider {
 // Provider implements provider.Provider
 // see NewProvider
 type provider struct {
-	logger log.Logger
-	info   *providers.ProviderInfo
-	dInfo  *dockerInfo
+	logger    log.Logger
+	info      *providers.ProviderInfo
+	dInfo     *dockerInfo
+	fetchInfo func() (*dockerInfo, *providers.ProviderInfo, error)
 }
 
 // String implements fmt.Stringer
@@ -279,7 +280,11 @@ func (p *provider) getDockerInfo() (*dockerInfo, *providers.ProviderInfo, error)
 	if p.info != nil && p.dInfo != nil {
 		return p.dInfo, p.info, nil
 	}
-	dInfo, pInfo, err := fetchDockerInfo()
+	fetch := p.fetchInfo
+	if fetch == nil {
+		fetch = fetchDockerInfo
+	}
+	dInfo, pInfo, err := fetch()
 	if err == nil {
 		p.dInfo = dInfo
 		p.info = pInfo
