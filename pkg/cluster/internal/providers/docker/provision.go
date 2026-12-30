@@ -52,7 +52,7 @@ func planCreation(cfg *config.Cluster, networkName string, dInfo *dockerInfo, pI
 	}
 
 	// these apply to all container creation
-	genericArgs, err := commonArgsWithInfo(cfg.Name, cfg, networkName, names, dInfo, pInfo)
+	genericArgs, err := commonArgs(cfg.Name, cfg, networkName, names, dInfo, pInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -132,12 +132,7 @@ func planCreation(cfg *config.Cluster, networkName string, dInfo *dockerInfo, pI
 }
 
 // commonArgs computes static arguments that apply to all containers
-func commonArgs(cluster string, cfg *config.Cluster, networkName string, nodeNames []string) ([]string, error) {
-	dInfo, pInfo, _ := fetchDockerInfo()
-	return commonArgsWithInfo(cluster, cfg, networkName, nodeNames, dInfo, pInfo)
-}
-
-func commonArgsWithInfo(cluster string, cfg *config.Cluster, networkName string, nodeNames []string, dInfo *dockerInfo, pInfo *providers.ProviderInfo) ([]string, error) {
+func commonArgs(cluster string, cfg *config.Cluster, networkName string, nodeNames []string, dInfo *dockerInfo, pInfo *providers.ProviderInfo) ([]string, error) {
 	// standard arguments all nodes containers need, computed once
 	args := []string{
 		"--detach", // run the container detached
