@@ -41,7 +41,8 @@ import (
 // NewProvider returns a new provider based on executing `docker ...`
 func NewProvider(logger log.Logger) providers.Provider {
 	return &provider{
-		logger: logger,
+		logger:    logger,
+		fetchInfo: fetchDockerInfo,
 	}
 }
 
@@ -85,9 +86,8 @@ func (p *provider) Provision(status *cli.Status, cfg *config.Cluster) (err error
 	status.Start(fmt.Sprintf("Preparing nodes %s", icons))
 	defer func() { status.End(err == nil) }()
 
-	// plan creating the containers using cached docker info
-	dInfo, pInfo, _ := p.getDockerInfo()
-	createContainerFuncs, err := planCreation(cfg, networkName, dInfo, pInfo)
+	// plan creating the containers
+	createContainerFuncs, err := p.plan(cfg, networkName)
 	if err != nil {
 		return err
 	}
@@ -269,6 +269,14 @@ func (p *provider) CollectLogs(dir string, nodes []nodes.Node) error {
 	return errors.AggregateConcurrent(fns)
 }
 
+// plan returns the funcs that will create the containers, using the cached
+// docker info. If docker info fails, planning continues without the optional
+// host-specific arguments.
+func (p *provider) plan(cfg *config.Cluster, networkName string) ([]func() error, error) {
+	dInfo, pInfo, _ := p.getDockerInfo()
+	return planCreation(cfg, networkName, dInfo, pInfo)
+}
+
 // Info returns the provider info.
 // The info is cached on the first time of the execution.
 func (p *provider) Info() (*providers.ProviderInfo, error) {
@@ -280,11 +288,7 @@ func (p *provider) getDockerInfo() (*dockerInfo, *providers.ProviderInfo, error)
 	if p.info != nil && p.dInfo != nil {
 		return p.dInfo, p.info, nil
 	}
-	fetch := p.fetchInfo
-	if fetch == nil {
-		fetch = fetchDockerInfo
-	}
-	dInfo, pInfo, err := fetch()
+	dInfo, pInfo, err := p.fetchInfo()
 	if err == nil {
 		p.dInfo = dInfo
 		p.info = pInfo

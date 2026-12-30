@@ -135,8 +135,8 @@ func TestDockerInfoCommonArgs(t *testing.T) {
 			if err != nil {
 				t.Fatalf("commonArgs() failed: %v", err)
 			}
-			if _, err := planCreation(cfg, "kind", dInfo, cachedPInfo); err != nil {
-				t.Fatalf("planCreation() failed: %v", err)
+			if _, err := p.plan(cfg, "kind"); err != nil {
+				t.Fatalf("plan() failed: %v", err)
 			}
 
 			joined := strings.Join(args, " ")
