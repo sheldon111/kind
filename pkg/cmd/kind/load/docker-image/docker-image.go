@@ -18,10 +18,14 @@ limitations under the License.
 package load
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
+	osexec "os/exec"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -32,7 +36,6 @@ import (
 	"sigs.k8s.io/kind/pkg/cmd/kind/internal/completion"
 	"sigs.k8s.io/kind/pkg/errors"
 	"sigs.k8s.io/kind/pkg/exec"
-	"sigs.k8s.io/kind/pkg/fs"
 	"sigs.k8s.io/kind/pkg/log"
 
 	"sigs.k8s.io/kind/pkg/internal/cli"
@@ -132,7 +135,6 @@ func runE(logger log.Logger, flags *flagpole, args []string) error {
 
 	// pick only the nodes that don't have the image
 	selectedNodes := map[string]nodes.Node{}
-	fns := []func() error{}
 	for i, imageName := range imageNames {
 		imageID := imageIDs[i]
 		processed := false
@@ -171,45 +173,92 @@ func runE(logger log.Logger, flags *flagpole, args []string) error {
 		return nil
 	}
 
-	// Setup the tar path where the images will be saved
-	dir, err := fs.TempDir("", "images-tar")
-	if err != nil {
-		return errors.Wrap(err, "failed to create tempdir")
+	selectedNodeList := make([]nodes.Node, 0, len(selectedNodes))
+	for _, selectedNode := range selectedNodes {
+		selectedNodeList = append(selectedNodeList, selectedNode)
 	}
-	defer os.RemoveAll(dir)
-	imagesTarPath := filepath.Join(dir, "images.tar")
-	// Save the images into a tar
-	err = save(imageNames, imagesTarPath)
-	if err != nil {
-		return err
+	return saveAndLoad(imageNames, selectedNodeList)
+}
+
+// saveAndLoad streams a single `docker save` to every node at once, without a
+// temporary tarball. All nodes receive the stream at the pace of the slowest.
+func saveAndLoad(imageNames []string, selectedNodes []nodes.Node) error {
+	if len(selectedNodes) == 0 {
+		return nil
 	}
 
-	// Load the images on the selected nodes
-	for _, selectedNode := range selectedNodes {
-		selectedNode := selectedNode // capture loop variable
-		fns = append(fns, func() error {
-			return loadImage(imagesTarPath, selectedNode)
+	var readers, writers []*os.File
+	closeAll := func(files []*os.File) {
+		for _, f := range files {
+			_ = f.Close()
+		}
+	}
+	defer func() { closeAll(readers); closeAll(writers) }()
+
+	stdouts := []io.Writer{}
+	loadFns := []func() error{}
+	for _, node := range selectedNodes {
+		node := node // capture loop variable
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			return errors.Wrap(err, "failed to create pipe")
+		}
+		readers = append(readers, pr)
+		writers = append(writers, pw)
+		stdouts = append(stdouts, pw)
+		loadFns = append(loadFns, func() error {
+			if err := nodeutils.LoadImageArchive(node, pr); err != nil {
+				return err
+			}
+			// Drain any unread trailing tar padding so the other nodes are not blocked.
+			_, _ = io.Copy(io.Discard, pr)
+			return nil
 		})
 	}
-	return errors.UntilErrorConcurrent(fns)
-}
 
-// TODO: we should consider having a cluster method to load images
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-// loads an image tarball onto a node
-func loadImage(imageTarName string, node nodes.Node) error {
-	f, err := os.Open(imageTarName)
-	if err != nil {
-		return errors.Wrap(err, "failed to open image")
+	// Use os/exec directly instead of pkg/exec.LocalCmd, which buffers all
+	// stdout into memory for RunError.
+	cmd := osexec.CommandContext(ctx, "docker", append([]string{"save"}, imageNames...)...)
+	cmd.Stdout = io.MultiWriter(stdouts...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = 5 * time.Second
+
+	saveErrCh := make(chan error, 1)
+	go func() {
+		err := cmd.Run()
+		closeAll(writers)
+		if err != nil {
+			err = errors.WithStack(&exec.RunError{
+				Command: cmd.Args,
+				Output:  stderr.Bytes(),
+				Inner:   err,
+			})
+		}
+		saveErrCh <- err
+	}()
+
+	loadErr := errors.UntilErrorConcurrent(loadFns)
+	if loadErr == nil {
+		return <-saveErrCh
 	}
-	defer f.Close()
-	return nodeutils.LoadImageArchive(node, f)
-}
 
-// save saves images to dest, as in `docker save`
-func save(images []string, dest string) error {
-	commandArgs := append([]string{"save", "-o", dest}, images...)
-	return exec.Command("docker", commandArgs...).Run()
+	// Wait briefly for an already-failing docker save to exit before cancelling.
+	// Readers stay open until then so that docker save does not fail with EPIPE.
+	graceTimer := time.AfterFunc(100*time.Millisecond, func() {
+		cancel()
+		closeAll(readers)
+	})
+	defer graceTimer.Stop()
+	saveErr := <-saveErrCh
+	// Once cancelled, saveErr only reports that we killed docker save.
+	if saveErr != nil && ctx.Err() == nil {
+		return saveErr
+	}
+	return loadErr
 }
 
 // imageID return the Id of the container image
