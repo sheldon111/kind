@@ -17,6 +17,7 @@ limitations under the License.
 package load
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -138,26 +139,20 @@ func runFakeDocker(args []string) int {
 }
 
 func writeFakeArchive(w io.Writer, header []byte, total int) error {
-	if total <= len(header) {
-		_, err := w.Write(header[:total])
+	var buf bytes.Buffer
+	size := fakeSize(total)
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{Name: "blobs/sha256/abc", Size: int64(size), Mode: 0o444}); err != nil {
 		return err
 	}
-	if _, err := w.Write(header); err != nil {
-		return err
+	_, _ = tw.Write(append(header, make([]byte, size-len(header))...))
+	_ = tw.Close()
+	b := buf.Bytes()
+	if total < size {
+		b = b[:total]
 	}
-	remaining := total - len(header)
-	chunk := bytes.Repeat([]byte("kind-docker-save-layer-data-0123456789abcdef\n"), 64*1024/45+1)[:64*1024]
-	for remaining > 0 {
-		n := len(chunk)
-		if remaining < n {
-			n = remaining
-		}
-		if _, err := w.Write(chunk[:n]); err != nil {
-			return err
-		}
-		remaining -= n
-	}
-	return nil
+	_, err := w.Write(b)
+	return err
 }
 
 func expectedFakeArchiveDigest(images []string, size int) string {
@@ -247,6 +242,7 @@ func setupFakeDocker(tb testing.TB, size int, failMode string) {
 type fakeNode struct {
 	name           string
 	snapshotterErr error
+	blobs          string
 	importFn       func(r io.Reader) error
 }
 
@@ -288,6 +284,12 @@ func (c *fakeCmd) Run() error {
 		}
 		return nil
 	case "ctr":
+		if len(c.args) > 1 && c.args[1] == "content" {
+			if c.node.blobs != "" {
+				_, _ = io.WriteString(c.stdout, c.node.blobs+"\n")
+			}
+			return nil
+		}
 		if c.node.importFn != nil {
 			return c.node.importFn(c.stdin)
 		}
@@ -676,5 +678,39 @@ func Test_checkIfImageReTagRequired(t *testing.T) {
 				t.Errorf("checkIfImageReTagRequired failed. Expected: [%v,%v,%v], got: [%v, %v, %v]", tc.returnValues[0], tc.returnValues[1], tc.sanitizedImage, exists, reTagRequired, sanitizedImage)
 			}
 		})
+	}
+}
+
+func fakeSize(total int) int {
+	if os.Getenv("FAKE_DOCKER_FAIL") == "midstream" {
+		return total * 2
+	}
+	return total
+}
+
+func Test_skipAndFallback(t *testing.T) {
+	setupFakeDocker(t, 4<<20, "")
+	for _, reject := range []bool{false, true} {
+		var a, b []int64
+		n1 := &fakeNode{name: "has", blobs: "sha256:abc", importFn: func(r io.Reader) error {
+			n, err := io.Copy(io.Discard, r)
+			a = append(a, n)
+			if reject && n < 1<<20 {
+				return errors.New("content not found")
+			}
+			return err
+		}}
+		n2 := &fakeNode{name: "lacks", importFn: func(r io.Reader) error {
+			n, err := io.Copy(io.Discard, r)
+			b = append(b, n)
+			return err
+		}}
+		if err := runSaveAndLoadWithTimeout(t, []string{"x:1"}, []nodes.Node{n1, n2}); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("reject=%v has=%v lacks=%v", reject, a, b)
+		if a[0] > 1<<20 || (reject && len(a) != 2) || b[len(b)-1] < 4<<20 {
+			t.Fatal("wrong bytes")
+		}
 	}
 }

@@ -18,6 +18,7 @@ limitations under the License.
 package load
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"fmt"
@@ -180,11 +181,93 @@ func runE(logger log.Logger, flags *flagpole, args []string) error {
 	return saveAndLoad(imageNames, selectedNodeList)
 }
 
-// saveAndLoad streams a single `docker save` to every node at once, without a
-// temporary tarball. All nodes receive the stream at the pace of the slowest.
+// minSkippableBlobSize keeps manifests and configs in the stream: they are
+// needed to import the image, and are far smaller than this. Layers cannot be
+// identified exactly, as docker save writes the image index after the blobs.
+const minSkippableBlobSize = 1 << 20
+
+// saveAndLoad loads the images, leaving out layers a node already has. If that
+// fails it loads the full images.
 func saveAndLoad(imageNames []string, selectedNodes []nodes.Node) error {
-	if len(selectedNodes) == 0 {
+	nodeBlobs := make([]map[string]bool, len(selectedNodes))
+	listFns := []func() error{}
+	for i, node := range selectedNodes {
+		i, node := i, node // capture loop variables
+		listFns = append(listFns, func() error {
+			nodeBlobs[i] = listBlobs(node)
+			return nil
+		})
+	}
+	_ = errors.UntilErrorConcurrent(listFns)
+
+	skipped, err := streamImages(imageNames, selectedNodes, nodeBlobs)
+	if err != nil && skipped {
+		_, err = streamImages(imageNames, selectedNodes, make([]map[string]bool, len(selectedNodes)))
+	}
+	return err
+}
+
+// listBlobs returns the archive paths of the blobs in the node's content store,
+// or nothing if they cannot be listed.
+func listBlobs(node nodes.Node) map[string]bool {
+	lines, err := exec.OutputLines(node.Command("ctr", "--namespace=k8s.io", "content", "ls", "--quiet"))
+	if err != nil {
 		return nil
+	}
+	blobs := map[string]bool{}
+	for _, digest := range lines {
+		blobs["blobs/"+strings.Replace(digest, ":", "/", 1)] = true
+	}
+	return blobs
+}
+
+// copyMissingBlobs copies the image archive to every node's writer, leaving out
+// the large blobs which that node already has.
+func copyMissingBlobs(archive io.Reader, writers []*os.File, nodeBlobs []map[string]bool) (skipped bool, err error) {
+	tarWriters := make([]*tar.Writer, len(writers))
+	for i, w := range writers {
+		tarWriters[i] = tar.NewWriter(w)
+	}
+	tr := tar.NewReader(archive)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return skipped, errors.Wrap(err, "failed to read image archive")
+		}
+		dsts := []io.Writer{}
+		for i, tw := range tarWriters {
+			if hdr.Size >= minSkippableBlobSize && nodeBlobs[i][hdr.Name] {
+				skipped = true
+				continue
+			}
+			if err := tw.WriteHeader(hdr); err != nil {
+				return skipped, errors.Wrap(err, "failed to write image archive")
+			}
+			dsts = append(dsts, tw)
+		}
+		if _, err := io.Copy(io.MultiWriter(dsts...), tr); err != nil {
+			return skipped, errors.Wrap(err, "failed to copy image archive")
+		}
+	}
+	for _, tw := range tarWriters {
+		if err := tw.Close(); err != nil {
+			return skipped, errors.Wrap(err, "failed to write image archive")
+		}
+	}
+	// Drain any trailing padding so that docker save exits cleanly.
+	_, err = io.Copy(io.Discard, archive)
+	return skipped, err
+}
+
+// streamImages streams a single `docker save` to every node at once, without a
+// temporary tarball. All nodes receive the stream at the pace of the slowest.
+// It returns whether any blobs in nodeBlobs were left out.
+func streamImages(imageNames []string, selectedNodes []nodes.Node, nodeBlobs []map[string]bool) (skipped bool, err error) {
+	if len(selectedNodes) == 0 {
+		return false, nil
 	}
 
 	var readers, writers []*os.File
@@ -195,17 +278,15 @@ func saveAndLoad(imageNames []string, selectedNodes []nodes.Node) error {
 	}
 	defer func() { closeAll(readers); closeAll(writers) }()
 
-	stdouts := []io.Writer{}
 	loadFns := []func() error{}
 	for _, node := range selectedNodes {
 		node := node // capture loop variable
 		pr, pw, err := os.Pipe()
 		if err != nil {
-			return errors.Wrap(err, "failed to create pipe")
+			return false, errors.Wrap(err, "failed to create pipe")
 		}
 		readers = append(readers, pr)
 		writers = append(writers, pw)
-		stdouts = append(stdouts, pw)
 		loadFns = append(loadFns, func() error {
 			if err := nodeutils.LoadImageArchive(node, pr); err != nil {
 				return err
@@ -222,15 +303,25 @@ func saveAndLoad(imageNames []string, selectedNodes []nodes.Node) error {
 	// Use os/exec directly instead of pkg/exec.LocalCmd, which buffers all
 	// stdout into memory for RunError.
 	cmd := osexec.CommandContext(ctx, "docker", append([]string{"save"}, imageNames...)...)
-	cmd.Stdout = io.MultiWriter(stdouts...)
+	archiveReader, archiveWriter := io.Pipe()
+	cmd.Stdout = archiveWriter
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = 5 * time.Second
 
+	var copyErr error
+	copyDone := make(chan struct{})
+	go func() {
+		skipped, copyErr = copyMissingBlobs(archiveReader, writers, nodeBlobs)
+		_ = archiveReader.CloseWithError(copyErr)
+		closeAll(writers)
+		close(copyDone)
+	}()
+
 	saveErrCh := make(chan error, 1)
 	go func() {
 		err := cmd.Run()
-		closeAll(writers)
+		_ = archiveWriter.Close()
 		if err != nil {
 			err = errors.WithStack(&exec.RunError{
 				Command: cmd.Args,
@@ -243,7 +334,11 @@ func saveAndLoad(imageNames []string, selectedNodes []nodes.Node) error {
 
 	loadErr := errors.UntilErrorConcurrent(loadFns)
 	if loadErr == nil {
-		return <-saveErrCh
+		<-copyDone
+		if saveErr := <-saveErrCh; saveErr != nil {
+			return skipped, saveErr
+		}
+		return skipped, copyErr
 	}
 
 	// Wait briefly for an already-failing docker save to exit before cancelling.
@@ -254,11 +349,12 @@ func saveAndLoad(imageNames []string, selectedNodes []nodes.Node) error {
 	})
 	defer graceTimer.Stop()
 	saveErr := <-saveErrCh
+	<-copyDone
 	// Once cancelled, saveErr only reports that we killed docker save.
 	if saveErr != nil && ctx.Err() == nil {
-		return saveErr
+		return skipped, saveErr
 	}
-	return loadErr
+	return skipped, loadErr
 }
 
 // imageID return the Id of the container image
